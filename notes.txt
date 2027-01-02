@@ -1,8 +1,0 @@
-Genshin impact map scraper and upscaler project
-GIMSUP
-
-
-Replace the title url with any tile from the network requests tab of the interactive map.
-python .\gidownloader2.py --output teyvat_full_1.png --tile-url https://game-cdn.appsample.com/gim/map-teyvat/v67-rc1/11/tile-2_0.jpg
-
-to upscale just pass the exe as a flag to upscaleng.py
