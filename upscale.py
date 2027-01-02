@@ -17,13 +17,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from PIL import Image, ImageChops, ImageStat, UnidentifiedImageError
+from PIL import Image, UnidentifiedImageError
 from tqdm import tqdm
+
+try:
+    import numpy as np
+except ImportError:  # The stitcher still works, but PNG compression is usually worse.
+    np = None
 
 Image.MAX_IMAGE_PIXELS = None
 
-SCRIPT_VERSION = "3.1.0"
 CACHE_SCHEMA_VERSION = 4
+WAIFU2X_TILE_SIZE = 256
+SCRIPT_DIR = Path(__file__).resolve().parent
+WAIFU2X_EXE_NAME = "waifu2x-ncnn-vulkan.exe" if os.name == "nt" else "waifu2x-ncnn-vulkan"
 
 
 
@@ -119,14 +126,10 @@ def tile_path(tile_dir: Path, manifest: Manifest, x: int, y: int) -> Path:
     return tile_dir / str(manifest.max_zoom) / f"tile_{x}_{y}{manifest.extension}"
 
 
-def tile_top_left_px(manifest: Manifest, x: int, y: int, y_direction: str) -> tuple[int, int]:
+def tile_top_left_px(manifest: Manifest, x: int, y: int) -> tuple[int, int]:
+    # AppSample tile Y increases upward, so the max-Y tile row is the top of the image.
     px = (x - manifest.bounds["min_x"]) * manifest.tile_width
-    if y_direction == "down":
-        py = (y - manifest.bounds["min_y"]) * manifest.tile_height
-    elif y_direction == "up":
-        py = (manifest.bounds["max_y"] - y) * manifest.tile_height
-    else:
-        raise ValueError(f"Bad y direction: {y_direction}")
+    py = (manifest.bounds["max_y"] - y) * manifest.tile_height
     return px, py
 
 
@@ -140,71 +143,18 @@ def verify_png_size(path: Path, expected: tuple[int, int]) -> bool:
         return False
 
 
-def edge_difference(path_a: Path, edge_a: str, path_b: Path, edge_b: str) -> float:
-    """Mean RGB absolute difference between one-pixel horizontal edges."""
-    with Image.open(path_a) as a_src, Image.open(path_b) as b_src:
-        a = a_src.convert("RGB")
-        b = b_src.convert("RGB")
-        if a.width != b.width:
-            width = min(a.width, b.width)
-            a = a.crop((0, 0, width, a.height))
-            b = b.crop((0, 0, width, b.height))
-        row_a = a.crop((0, a.height - 1, a.width, a.height)) if edge_a == "bottom" else a.crop((0, 0, a.width, 1))
-        row_b = b.crop((0, b.height - 1, b.width, b.height)) if edge_b == "bottom" else b.crop((0, 0, b.width, 1))
-        diff = ImageChops.difference(row_a, row_b)
-        return sum(ImageStat.Stat(diff).mean) / 3.0
-
-
-def detect_tile_y_direction(
-    manifest: Manifest,
-    tile_dir: Path,
-    tiles_present: set[tuple[int, int]],
-    max_pairs: int = 96,
-) -> tuple[str, float, float]:
-    """Pick the tile-Y direction whose neighboring JPEG edges are most continuous."""
-    coords = sorted(tiles_present)
-
-    def pairs_for(delta_y: int) -> list[tuple[tuple[int, int], tuple[int, int]]]:
-        pairs = [((x, y), (x, y + delta_y)) for x, y in coords if (x, y + delta_y) in tiles_present]
-        if len(pairs) > max_pairs:
-            step = len(pairs) / max_pairs
-            pairs = [pairs[min(len(pairs) - 1, int(i * step))] for i in range(max_pairs)]
-        return pairs
-
-    def score(delta_y: int) -> float:
-        values: list[float] = []
-        for (ax, ay), (bx, by) in pairs_for(delta_y):
-            pa = tile_path(tile_dir, manifest, ax, ay)
-            pb = tile_path(tile_dir, manifest, bx, by)
-            if pa.is_file() and pb.is_file():
-                try:
-                    values.append(edge_difference(pa, "bottom", pb, "top"))
-                except (OSError, UnidentifiedImageError):
-                    pass
-        if not values:
-            raise ToolError("Could not sample neighboring source tiles to detect Y orientation")
-        return sum(values) / len(values)
-
-    down_score = score(+1)
-    up_score = score(-1)
-    direction = "down" if down_score <= up_score else "up"
-    return direction, down_score, up_score
-
-
-def cache_fingerprint(manifest: Manifest, args: argparse.Namespace, y_direction: str, model_dir: Path) -> str:
+def cache_fingerprint(manifest: Manifest, args: argparse.Namespace, model_dir: Path) -> str:
     payload = {
-        "script_version": SCRIPT_VERSION,
         "cache_schema": CACHE_SCHEMA_VERSION,
         "tile_prefix": manifest.tile_prefix,
         "tile_suffix": manifest.tile_suffix,
         "max_zoom": manifest.max_zoom,
         "bounds": manifest.bounds,
         "tile_size": [manifest.tile_width, manifest.tile_height],
-        "y_direction": y_direction,
         "chunk_size": args.chunk_size,
         "overlap": args.overlap,
         "noise": args.noise,
-        "waifu_tile_size": args.tile_size,
+        "waifu_tile_size": WAIFU2X_TILE_SIZE,
         "jobs": args.jobs,
         "gpu": args.gpu,
         "model_dir": str(model_dir),
@@ -250,7 +200,6 @@ def render_input_chunk(
     tile_dir: Path,
     tiles_present: set[tuple[int, int]],
     plan: ChunkPlan,
-    y_direction: str,
 ) -> Image.Image:
     canvas = Image.new("RGBA", (plan.input_width, plan.input_height), (0, 0, 0, 0))
     tw, th = manifest.tile_width, manifest.tile_height
@@ -258,18 +207,15 @@ def render_input_chunk(
     min_tile_x = manifest.bounds["min_x"] + (plan.in_x0 // tw)
     max_tile_x = manifest.bounds["min_x"] + ((plan.in_x1 - 1) // tw)
 
-    # Conservative Y ranges for both directions. We filter by actual intersection anyway.
-    min_tile_y = manifest.bounds["min_y"]
-    max_tile_y = manifest.bounds["max_y"]
+    # Pixel rows run top-down while tile Y runs bottom-up.
+    max_tile_y = manifest.bounds["max_y"] - (plan.in_y0 // th)
+    min_tile_y = manifest.bounds["max_y"] - ((plan.in_y1 - 1) // th)
 
     for tile_y in range(min_tile_y, max_tile_y + 1):
-        tile_py_test = tile_top_left_px(manifest, manifest.bounds["min_x"], tile_y, y_direction)[1]
-        if tile_py_test + th <= plan.in_y0 or tile_py_test >= plan.in_y1:
-            continue
         for tile_x in range(min_tile_x, max_tile_x + 1):
             if (tile_x, tile_y) not in tiles_present:
                 continue
-            tile_px, tile_py = tile_top_left_px(manifest, tile_x, tile_y, y_direction)
+            tile_px, tile_py = tile_top_left_px(manifest, tile_x, tile_y)
             inter_x0 = max(plan.in_x0, tile_px)
             inter_y0 = max(plan.in_y0, tile_py)
             inter_x1 = min(plan.in_x1, tile_px + tw)
@@ -300,7 +246,6 @@ def run_waifu2x(
     output_png: Path,
     noise: int,
     model_dir: Path,
-    tile_size: int,
     jobs: str,
     gpu: int | None,
     extra_args: list[str],
@@ -318,7 +263,7 @@ def run_waifu2x(
         "-m",
         str(model_dir),
         "-t",
-        str(tile_size),
+        str(WAIFU2X_TILE_SIZE),
         "-j",
         jobs,
     ]
@@ -362,11 +307,9 @@ def ensure_chunk_center(
     tiles_present: set[tuple[int, int]],
     plan: ChunkPlan,
     files: ChunkFiles,
-    y_direction: str,
     exe: Path,
     model_dir: Path,
     noise: int,
-    tile_size: int,
     jobs: str,
     gpu: int | None,
     extra_args: list[str],
@@ -381,7 +324,7 @@ def ensure_chunk_center(
     files.output_png.parent.mkdir(parents=True, exist_ok=True)
     files.center_png.parent.mkdir(parents=True, exist_ok=True)
 
-    chunk = render_input_chunk(manifest, tile_dir, tiles_present, plan, y_direction)
+    chunk = render_input_chunk(manifest, tile_dir, tiles_present, plan)
     chunk.save(files.input_png, format="PNG", compress_level=temp_compression)
     run_waifu2x(
         exe=exe,
@@ -389,7 +332,6 @@ def ensure_chunk_center(
         output_png=files.output_png,
         noise=noise,
         model_dir=model_dir,
-        tile_size=tile_size,
         jobs=jobs,
         gpu=gpu,
         extra_args=extra_args,
@@ -438,7 +380,13 @@ class StreamingPNG:
     def write_row(self, rgba_row: bytes) -> None:
         if len(rgba_row) != self.width * 4:
             raise ToolError(f"Bad row size {len(rgba_row)} expected {self.width * 4}")
-        scanline = b"\x00" + rgba_row
+        if np is not None:
+            pixels = np.frombuffer(rgba_row, dtype=np.uint8)
+            filtered = pixels.copy()
+            filtered[4:] = filtered[4:] - filtered[:-4]
+            scanline = b"\x01" + filtered.tobytes()
+        else:
+            scanline = b"\x00" + rgba_row
         compressed = self.compressor.compress(scanline)
         if compressed:
             self.buffer.extend(compressed)
@@ -472,28 +420,6 @@ class ChunkRowCache:
         self.images = []
 
 
-def detect_final_row_order(
-    center_files: dict[tuple[int, int], Path], rows: int, cols: int
-) -> tuple[str, float, float]:
-    sample_cols = sorted(set([0, max(0, cols // 3), max(0, (2 * cols) // 3), cols - 1]))
-
-    def score(order: list[int]) -> float:
-        values: list[float] = []
-        for upper, lower in zip(order, order[1:]):
-            for col in sample_cols:
-                a = center_files[(upper, col)]
-                b = center_files[(lower, col)]
-                values.append(edge_difference(a, "bottom", b, "top"))
-        return sum(values) / len(values) if values else float("inf")
-
-    normal = list(range(rows))
-    reverse = list(reversed(normal))
-    normal_score = score(normal)
-    reverse_score = score(reverse)
-    choice = "normal" if normal_score <= reverse_score else "reverse"
-    return choice, normal_score, reverse_score
-
-
 def stitch_centers_to_png(
     output: Path,
     plans: list[ChunkPlan],
@@ -501,14 +427,9 @@ def stitch_centers_to_png(
     width: int,
     height: int,
     compression: int,
-    row_order_mode: str,
 ) -> None:
     rows = max(plan.row for plan in plans) + 1
     cols = max(plan.col for plan in plans) + 1
-    if row_order_mode not in {"normal", "reverse"}:
-        raise ToolError(f"Unsupported final row order: {row_order_mode}")
-    row_order = list(range(rows)) if row_order_mode == "normal" else list(reversed(range(rows)))
-    print(f"Final chunk-row order: {row_order_mode}")
 
     temp = output.with_suffix(output.suffix + ".part")
     temp.unlink(missing_ok=True)
@@ -517,7 +438,7 @@ def stitch_centers_to_png(
     try:
         with StreamingPNG(temp, width, height, compression) as writer:
             with tqdm(total=height, desc="Final PNG", unit="row") as progress:
-                for chunk_row in row_order:
+                for chunk_row in range(rows):
                     row_images = cache.open_row(chunk_row)
                     row_height = row_images[0].height
                     for local_y in range(row_height):
@@ -542,41 +463,40 @@ def human_duration(seconds: float) -> str:
 
 
 
+def find_waifu2x_exe() -> Path:
+    """Look for waifu2x-ncnn-vulkan[-<version>-<os>]/<exe> next to this script."""
+    candidates = [SCRIPT_DIR / WAIFU2X_EXE_NAME]
+    candidates += sorted(SCRIPT_DIR.glob(f"waifu2x-ncnn-vulkan*/{WAIFU2X_EXE_NAME}"), reverse=True)
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    raise ToolError(
+        f"Could not find {WAIFU2X_EXE_NAME} in a waifu2x-ncnn-vulkan* folder next to "
+        f"{SCRIPT_DIR}. Pass --waifu2x-exe."
+    )
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Chunk a Teyvat tile workspace, run waifu2x-ncnn-vulkan on each chunk, and stitch the cleaned result."
     )
-    p.add_argument("--version", action="version", version=f"%(prog)s {SCRIPT_VERSION}")
     p.add_argument("--workspace", type=Path, default=Path("teyvat_map_work"))
-    p.add_argument("--output", type=Path, default=Path("teyvat_full_waifu2x_v3_1_0.png"))
-    p.add_argument("--waifu2x-exe", type=Path, required=True)
+    p.add_argument("--output", type=Path, default=Path("teyvat_full_waifu2x.png"))
+    p.add_argument(
+        "--waifu2x-exe",
+        type=Path,
+        help="Defaults to ./waifu2x-ncnn-vulkan* and the exe inside",
+    )
     p.add_argument("--model-dir", type=Path, help="Defaults to <exe_dir>/models-cunet")
     p.add_argument("--noise", type=int, default=2, choices=[-1, 0, 1, 2, 3])
-    p.add_argument("--tile-size", type=int, default=256, help="waifu2x internal inference tile size")
     p.add_argument("--jobs", default="1:1:1", help="waifu2x load:proc:save thread counts")
     p.add_argument("--gpu", type=int, default=0, help="GPU index for waifu2x; use -1 to let it choose")
     p.add_argument("--chunk-size", type=int, default=4096, help="useful output chunk size in pixels")
     p.add_argument("--overlap", type=int, default=64, help="context overlap in pixels on each side")
-    p.add_argument(
-        "--tile-y-direction",
-        choices=("auto", "down", "up"),
-        default="up",
-        help=(
-            "source tile Y orientation. Default is up, matching the known-good downloader: "
-            "tile rows are read from max Y to min Y"
-        ),
-    )
     p.add_argument("--temp-compression", type=int, default=0, choices=range(0, 10), help="PNG compression for chunk temp files")
     p.add_argument("--final-compression", type=int, default=1, choices=range(0, 10), help="PNG compression for final output")
     p.add_argument("--keep-temp", action="store_true", help="keep raw input and processed chunk PNGs")
     p.add_argument("--restitch-only", action="store_true", help="skip waifu2x and only stitch existing center chunks")
-    p.add_argument(
-        "--final-row-order",
-        choices=("normal", "reverse"),
-        default="normal",
-        help="completed chunk-row order; normal is correct when chunks were rendered at absolute coordinates",
-    )
-    p.add_argument("--center-dir", type=Path, help="use an existing center-chunk directory, mainly for repairing output from an older run")
     p.add_argument("--reprocess", action="store_true", help="delete the matching cache and process every chunk again")
     p.add_argument("--clean-centers-after", action="store_true", help="delete cropped center chunks after final PNG succeeds")
     p.add_argument("--extra-waifu-args", nargs=argparse.REMAINDER, default=[])
@@ -599,7 +519,7 @@ def main() -> int:
     width = (manifest.bounds["max_x"] - manifest.bounds["min_x"] + 1) * manifest.tile_width
     height = (manifest.bounds["max_y"] - manifest.bounds["min_y"] + 1) * manifest.tile_height
 
-    exe = args.waifu2x_exe.resolve()
+    exe = args.waifu2x_exe.resolve() if args.waifu2x_exe else find_waifu2x_exe()
     if not exe.is_file():
         raise ToolError(f"waifu2x executable not found: {exe}")
     model_dir = args.model_dir.resolve() if args.model_dir else (exe.parent / "models-cunet").resolve()
@@ -608,37 +528,25 @@ def main() -> int:
 
     gpu = None if args.gpu < 0 else args.gpu
 
-    if args.tile_y_direction == "auto":
-        y_direction, down_score, up_score = detect_tile_y_direction(manifest, tile_dir, tiles_present)
-        print(
-            f"Source tile-Y probe: down seam={down_score:.2f}, up seam={up_score:.2f}; "
-            f"selected {y_direction}"
-        )
-    else:
-        y_direction = args.tile_y_direction
-
     plans = build_chunk_plans(width, height, args.chunk_size, args.overlap)
     chunk_rows = max(plan.row for plan in plans) + 1
     chunk_cols = max(plan.col for plan in plans) + 1
 
-    cache_key = cache_fingerprint(manifest, args, y_direction, model_dir)
-    version_tag = SCRIPT_VERSION.replace(".", "_")
-    work_root = args.workspace / f"waifu2x_work_v{version_tag}" / cache_key
+    cache_key = cache_fingerprint(manifest, args, model_dir)
+    work_root = args.workspace / "waifu2x_work" / cache_key
     if args.reprocess and work_root.exists():
         shutil.rmtree(work_root)
     input_dir = work_root / "input"
     output_dir = work_root / "output"
-    center_dir = args.center_dir.resolve() if args.center_dir else (work_root / "center")
+    center_dir = work_root / "center"
 
     settings = {
-        "script_version": SCRIPT_VERSION,
         "cache_schema": CACHE_SCHEMA_VERSION,
         "cache_key": cache_key,
-        "tile_y_direction": y_direction,
         "chunk_size": args.chunk_size,
         "overlap": args.overlap,
         "noise": args.noise,
-        "waifu_tile_size": args.tile_size,
+        "waifu_tile_size": WAIFU2X_TILE_SIZE,
         "jobs": args.jobs,
         "gpu": args.gpu,
         "model_dir": str(model_dir),
@@ -666,28 +574,16 @@ def main() -> int:
         )
         center_files[(plan.row, plan.col)] = files.center_png
 
-    print(f"Teyvat waifu2x chunk runner v{SCRIPT_VERSION}")
-    print(f"Script file: {Path(__file__).resolve()}")
+    print("Teyvat waifu2x chunk runner")
     print(f"Cache schema: {CACHE_SCHEMA_VERSION}")
     print(f"Source dimensions: {width:,} x {height:,}")
     print(f"Chunk grid: {chunk_rows} x {chunk_cols} = {len(plans)} chunks")
     print(f"Useful chunk size: {args.chunk_size}px, overlap: {args.overlap}px")
-    print(f"Source tile-Y direction: {y_direction}")
-    print(
-        "Source tile-row order: "
-        + ("max Y -> min Y (matches known-good downloader)" if y_direction == "up" else "min Y -> max Y")
-    )
-    if y_direction == "down":
-        print(
-            "WARNING: down is the row order that produced the 256-pixel band/interlacing defect "
-            "with this tile cache.",
-            file=sys.stderr,
-        )
     print(f"Cache key: {cache_key}")
     print(f"Center directory: {center_dir}")
     print(f"waifu2x exe: {exe}")
     print(f"model dir: {model_dir}")
-    print(f"noise: {args.noise}, waifu tile size: {args.tile_size}, jobs: {args.jobs}, gpu: {'auto' if gpu is None else gpu}")
+    print(f"noise: {args.noise}, waifu tile size: {WAIFU2X_TILE_SIZE}, jobs: {args.jobs}, gpu: {'auto' if gpu is None else gpu}")
 
     if not args.restitch_only:
         existing = sum(
@@ -712,11 +608,9 @@ def main() -> int:
                     tiles_present=tiles_present,
                     plan=plan,
                     files=files,
-                    y_direction=y_direction,
                     exe=exe,
                     model_dir=model_dir,
                     noise=args.noise,
-                    tile_size=args.tile_size,
                     jobs=args.jobs,
                     gpu=gpu,
                     extra_args=args.extra_waifu_args,
@@ -746,7 +640,6 @@ def main() -> int:
         width=width,
         height=height,
         compression=args.final_compression,
-        row_order_mode=args.final_row_order,
     )
     print(f"Done: {args.output}")
 
