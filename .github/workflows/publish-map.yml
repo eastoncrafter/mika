@@ -1,0 +1,72 @@
+name: Publish new Teyvat map
+
+on:
+  schedule:
+    - cron: "0 9 * * *" # every 3 days, 14:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write # keepalive: re-enable this workflow so GitHub's 60-day timer resets
+
+concurrency:
+  group: publish-map
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ secrets.RELEASE_TOKEN }} # releases are published as the token's owner
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Check live map version
+        id: version
+        run: |
+          version=$(python -c "import mika; print(mika.discover_from_site_html(mika.DEFAULT_SITE_URL, 60).pattern.version)")
+          echo "Live map version: $version"
+          # v72-rc1 -> "Patch v7.2", v58 -> "Patch v5.8"
+          digits=$(echo "$version" | sed -nE 's/^v([0-9]+).*/\1/p')
+          if [ -n "$digits" ] && [ "${#digits}" -ge 2 ]; then
+            title="Patch v${digits%?}.${digits: -1}"
+          else
+            title="Map $version"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "title=$title" >> "$GITHUB_OUTPUT"
+          echo "tag=${title// /-}" >> "$GITHUB_OUTPUT" # "Patch v7.2" -> "Patch-v7.2"
+          # Match on title, so releases with any tag (e.g. Image-Releases) count as published.
+          if gh release list --limit 1000 --json name --jq '.[].name' | grep -Fxq "$title"; then
+            echo "Release \"$title\" already exists; nothing to do."
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download and stitch map
+        if: steps.version.outputs.new == 'true'
+        run: python mika.py --output "teyvat_${{ steps.version.outputs.version }}.png"
+
+      - name: Publish release
+        if: steps.version.outputs.new == 'true'
+        run: |
+          gh release create "${{ steps.version.outputs.tag }}" \
+            "teyvat_${{ steps.version.outputs.version }}.png" \
+            --title "${{ steps.version.outputs.title }}" \
+            --notes "Full-resolution Teyvat map stitched from AppSample tile set ${{ steps.version.outputs.version }}."
+
+      - name: Keepalive
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow enable publish-map.yml --repo "${{ github.repository }}"
